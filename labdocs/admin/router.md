@@ -34,24 +34,56 @@ ImmortalWrt 是 OpenWrt 的一个分支，使用 UCI（Unified Configuration Int
 
 ## 接口和地址
 
+`br-lan` 是 **VLAN 感知桥**（VLAN filtering），`lan1`–`lan4` 都是它的成员，用户网与管理网用两个 VLAN 区分。这是 DSA 交换机芯片上的标准结构。
+
 | 接口 | 地址 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | eth1 | WAN，DHCP/DHCPv6 | 连接校园网，获取 IPv4 地址和 IPv6 前缀，后者供 NAT66 使用。 |
-| lan4 | 172.16.23.254/24 | 连接 H3C 的 GE1/0/47，服务器管理网侧接口。 |
-| br-lan | 172.16.34.254/24、`fd45:d5fc:44f6::1/64` | 用户网桥，包含无线接口和 VLAN 3714 子接口。 |
-| lan1、lan2、lan3 | 无独立地址 | 路由器上的物理 LAN 口，均已加入 br-lan，直连设备属于用户网。 |
-| lan4.3714 | 无独立地址 | 802.1Q 子接口，桥接到 br-lan，承载 VLAN 3714。 |
-| ra0 | 无独立地址 | 2.4 GHz 无线接口。 |
-| rax0 | 无独立地址 | 5 GHz 无线接口。 |
+| br-lan | 无独立地址 | VLAN 感知桥，成员为 `lan1`、`lan2`、`lan3`、`lan4`。 |
+| br-lan.3714 | 172.16.34.254/24、`fd45:d5fc:44f6::1/60` | 用户网接口，承载 VLAN 3714：`lan1`–`lan3` 不带标签，`lan4` 打标签。 |
+| br-lan.3704 | 172.16.23.254/24 | 管理网接口，承载 VLAN 3704：`lan4` 不带标签（PVID 3704）。 |
+| lan1、lan2、lan3 | 无独立地址 | 路由器上的物理 LAN 口，作为 VLAN 3714 的不带标签成员，直连设备属于用户网。 |
+| lan4 | 无独立地址 | 上联口，接 H3C 的 GE1/0/47：VLAN 3714 带标签，VLAN 3704 不带标签。 |
+| ra0 | 无独立地址 | 2.4 GHz 无线接口，桥接到 `br-lan`，属于 VLAN 3714。 |
+| rax0 | 无独立地址 | 5 GHz 无线接口，同上。 |
 
-路由器通过 GE1/0/47 与 H3C 相连。这个端口在交换机侧是 Trunk，PVID 为 3704，允许 VLAN 3704 和 3714。路由器侧把 `lan4` 作为不带标签的管理网接口，把 `lan4.3714` 桥接到 `br-lan`，所以：
+上述结构对应 `/etc/config/network` 中的这几段：
 
-- 管理网 172.16.23.0/24 的流量不带标签，进入 VLAN 3704。
-- 用户网 172.16.34.0/24 的流量带 VLAN 3714 标签，进入 `br-lan`。
+```text
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'lan1'
+	list ports 'lan2'
+	list ports 'lan3'
+	list ports 'lan4'
+
+config bridge-vlan
+	option device 'br-lan'
+	option vlan '3704'
+	list ports 'lan4:u*'
+
+config bridge-vlan
+	option device 'br-lan'
+	option vlan '3714'
+	list ports 'lan1:u*'
+	list ports 'lan2:u*'
+	list ports 'lan3:u*'
+	list ports 'lan4:t'
+```
+
+路由器通过 GE1/0/47 与 H3C 相连。这个端口在交换机侧是 Trunk，PVID 为 3704，允许 VLAN 3704 和 3714，与路由器侧一一对应：
+
+- 管理网 172.16.23.0/24 的流量不带标签，进入 VLAN 3704，落在 `br-lan.3704`。
+- 用户网 172.16.34.0/24 的流量带 VLAN 3714 标签，落在 `br-lan.3714`。
 
 用户终端的默认网关仍是 H3C 的 172.16.34.1，不是路由器的 172.16.34.254。路由器在用户网中的角色是 DHCP 服务器（分配 IPv4 地址）、DNS 服务器和 IPv6 网关；H3C 只保留 172.16.34.1 做网关。排查用户上不了网时，看默认网关是不是 172.16.34.1、DHCP 服务器是不是 172.16.34.254。
 
-直插路由器 LAN1/LAN2/LAN3 的设备，和插在交换机 VLAN 3714 接入口（GE1/0/25–46）的设备，进的是同一个 br-lan 二层域，同网段、同 DHCP 池、同网关，彼此能互相发现和通信。LAN4 已被 `h3clan` 用作管理网接口，不在用户网内。
+直插路由器 LAN1/LAN2/LAN3 的设备，和插在交换机 VLAN 3714 接入口（GE1/0/25–46）的设备，进的是同一个二层域（VLAN 3714），同网段、同 DHCP 池、同网关，彼此能互相发现和通信。LAN4 是上联口，不属于用户网。
+
+::: warning
+不要把 `lan4` 拆成 `lan4.3714` 这样的 802.1Q 子接口再桥接到 `br-lan`。2026-12-08 之前就是这个结构，结果是 `lan1`–`lan3` 与 `lan4.3714` 之间的二层转发不工作：直插 LAN 口的终端能拿到 DHCP 地址、能用 IPv6 访问外网（流量由路由器自身处理），但 ARP 不到网关 172.16.34.1，IPv4 完全上不了网，而无线终端一切正常。改为 VLAN 感知桥后恢复正常。回退用的配置备份在路由器 `/root/net-vlanbridge.bak.20261208-194742/`。
+:::
 
 ## 路由
 
@@ -76,7 +108,7 @@ IPv6 的默认路由通过 WAN 口的链路本地网关指向校园网。WAN 口
 
 LAN 侧使用固定的 ULA 前缀 `fd45:d5fc:44f6::/64`：
 
-- 路由器在 `br-lan` 上的地址是 `fd45:d5fc:44f6::1/64`。
+- 路由器在 `br-lan.3714` 上的地址是 `fd45:d5fc:44f6::1/60`。
 - RA 向终端通告该 ULA 前缀，默认网关是路由器的链路本地地址。
 - DHCPv6 向终端分配 ULA 地址，RDNSS 为 `fd45:d5fc:44f6::1`。
 - 终端访问校园网或互联网时，源地址在 WAN 侧由 NAT66 masquerade 转换为 WAN 口的 IPv6 地址。
@@ -244,12 +276,15 @@ uci commit network
 | 能 ping 通 IP，不能解析域名 | dnsmasq 是否运行、上游 DNS 是否可达、`/etc/resolv.conf` 是否被改。 |
 | 无线连不上 | SSID 是否广播、密码是否正确、无线接口是否 up。 |
 | 5G 下载大响应或 API 卡住，2.4G 和有线正常 | 按“无线网络 → 5G 大响应下载卡顿”临时关闭 HNAT 后复测。 |
-| 管理网访问不了路由器 | 检查 GE1/0/47 的 Trunk 是否允许 VLAN 3704，路由器 `lan4` 是否有 172.16.23.254。 |
+| 管理网访问不了路由器 | 检查 GE1/0/47 的 Trunk 是否允许 VLAN 3704，路由器 `br-lan.3704` 是否有 172.16.23.254。 |
+| 直插 LAN1–LAN3 的终端上不了网，无线和交换机接入口正常 | `bridge vlan show` 看 `lan1`–`lan3` 是否在 VLAN 3714、`lan4` 是否 3714 带标签 / 3704 不带标签；`ip -br addr` 看 `br-lan.3714` 是否有 172.16.34.254。若被改回“`lan4` 加 802.1Q 子接口再入桥”的结构，二层转发会失效。 |
 | IPv6 不通 | WAN 是否获取到 IPv6 前缀和默认路由、RA/DHCPv6 是否开启、终端是否拿到 `fd45:d5fc:44f6::/64` 的 ULA 地址、NAT66 masquerade 是否生效。 |
 
 ## 变更注意
 
 - 修改 GE1/0/47 相关配置时，保留 VLAN 3704 和 3714。去掉 3704 会失去管理网，去掉 3714 会影响用户网（交换机 client 口那一路）。
+- `br-lan` 是 VLAN 感知桥，`lan4` 是桥成员。修改接口结构时不要给桥成员（`lan1`–`lan4`）再建 802.1Q 子接口，用户网与管理网用 `config bridge-vlan` 区分；改完先 `bridge vlan show` 确认端口与 VLAN 归属，再 `ip -br addr` 确认 `br-lan.3714`、`br-lan.3704` 地址都在。改动前备份 `/etc/config/network`，需要回退时把备份拷回并执行 `/etc/init.d/network restart`。
+- 管理入口的命令里，`ip -br addr` 现在会显示 `br-lan.3714` 与 `br-lan.3704` 两个接口；查桥的 VLAN 归属用 `bridge vlan show`，查端口状态用 `bridge link show`。
 - 不要在 H3C 上重启用户网 DHCP：IPv4 地址现在只由路由器发，H3C 的池和全局 DHCP 都已关闭。要让 H3C 重新发地址需重建池 + `dhcp enable` + 接口 apply，且必须先停路由器的 DHCPv4，避免双服务器冲突。
 - 调整 DHCP 地址池范围时，注意 172.16.34.1（网关，H3C）和 172.16.34.254（路由器/首选 DNS）不能被分配出去。
 - 修改 WAN 口配置会导致所有出网流量中断，安排在维护窗口内。
